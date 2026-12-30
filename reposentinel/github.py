@@ -61,6 +61,13 @@ class GitHubTreeEntry:
     size: int
 
 
+@dataclass(frozen=True)
+class GitHubFile:
+    path: str
+    sha: str
+    content: str
+
+
 class GitHubClient:
     """Read-only GitHub REST client. It never logs or exposes the token."""
 
@@ -152,17 +159,66 @@ class GitHubClient:
         return entries, bool(payload.get("truncated", False))
 
     def read_file(self, full_name: str, path: str, commit_sha: str) -> str:
+        return self.read_file_info(full_name, path, commit_sha).content
+
+    def read_file_info(self, full_name: str, path: str, ref: str) -> GitHubFile:
         owner, repo = _split_full_name(full_name)
         encoded_path = "/".join(quote(part) for part in path.split("/"))
-        response = self._request("GET", f"/repos/{quote(owner)}/{quote(repo)}/contents/{encoded_path}", params={"ref": commit_sha})
-        payload = response.json()
-        if not isinstance(payload, dict) or payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+        response = self._request("GET", f"/repos/{quote(owner)}/{quote(repo)}/contents/{encoded_path}", params={"ref": ref})
+        payload = self._json(response)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("type") not in {None, "file"}
+            or not isinstance(payload.get("sha"), str)
+            or payload.get("encoding") != "base64"
+            or not isinstance(payload.get("content"), str)
+        ):
             raise APIResponseError(f"GitHub returned unsupported content for {path}")
         try:
             encoded = "".join(payload["content"].split())
-            return base64.b64decode(encoded, validate=True).decode("utf-8")
+            content = base64.b64decode(encoded, validate=True).decode("utf-8")
         except (ValueError, UnicodeDecodeError) as error:
             raise APIResponseError(f"GitHub returned non-UTF-8 or malformed content for {path}") from error
+        return GitHubFile(path=path, sha=payload["sha"], content=content)
+
+
+class GitHubWriter:
+    """Explicit content writer backed only by a separately configured write token."""
+
+    def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None) -> None:
+        if not settings.github_write_token:
+            raise MissingCredentialsError("REPOSENTINEL_GITHUB_WRITE_TOKEN is not configured")
+        write_settings = settings.model_copy(update={"github_token": settings.github_write_token})
+        self._client = GitHubClient(write_settings, transport=transport)
+
+    def get_repository(self, full_name: str) -> GitHubRepository:
+        return self._client.get_repository(full_name)
+
+    def get_default_branch_sha(self, repository: GitHubRepository) -> str:
+        return self._client.get_default_branch_sha(repository)
+
+    def read_file_info(self, full_name: str, path: str, ref: str) -> GitHubFile:
+        return self._client.read_file_info(full_name, path, ref)
+
+    def commit_file(self, full_name: str, path: str, content: str, *, branch: str, sha: str, message: str) -> str:
+        owner, repo = _split_full_name(full_name)
+        encoded_path = "/".join(quote(part) for part in path.split("/"))
+        response = self._client._request(
+            "PUT",
+            f"/repos/{quote(owner)}/{quote(repo)}/contents/{encoded_path}",
+            json={
+                "message": message,
+                "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+                "sha": sha,
+                "branch": branch,
+            },
+        )
+        payload = self._client._json(response)
+        commit = payload.get("commit") if isinstance(payload, dict) else None
+        commit_sha = commit.get("sha") if isinstance(commit, dict) else None
+        if not isinstance(commit_sha, str) or not commit_sha:
+            raise APIResponseError("GitHub did not return the update commit SHA")
+        return commit_sha
 
 
 def _split_full_name(full_name: str) -> tuple[str, str]:

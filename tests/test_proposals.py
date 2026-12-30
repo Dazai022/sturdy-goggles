@@ -7,8 +7,9 @@ import httpx
 
 from reposentinel.config import Settings
 from reposentinel.db import Database
+from reposentinel.github import GitHubFile, GitHubRepository
 from reposentinel.llm import OllamaClient, PatchProposal
-from reposentinel.proposal import ProposalEligibilityError, propose_finding, validate_unified_diff
+from reposentinel.proposal import ProposalEligibilityError, apply_proposal, apply_unified_diff, propose_finding, validate_unified_diff
 
 
 SOURCE = "value = sanitize(input_value)\nreturn value\n"
@@ -29,6 +30,28 @@ class FakeGitHub:
     def read_file(self, full_name: str, path: str, commit_sha: str) -> str:
         self.reads.append((full_name, path, commit_sha))
         return self.source
+
+
+class FakeWriter:
+    def __init__(self, source: str = SOURCE, head: str = "commit123") -> None:
+        self.source = source
+        self.head = head
+        self.commits: list[tuple[str, str, str, str, str]] = []
+
+    def get_repository(self, full_name: str) -> GitHubRepository:
+        return GitHubRepository(full_name, "main", None, False)
+
+    def get_default_branch_sha(self, repository: GitHubRepository) -> str:
+        return self.head
+
+    def read_file_info(self, full_name: str, path: str, ref: str) -> GitHubFile:
+        return GitHubFile(path, "file123", self.source)
+
+    def commit_file(self, full_name: str, path: str, content: str, *, branch: str, sha: str, message: str) -> str:
+        self.commits.append((full_name, path, content, branch, sha))
+        self.source = content
+        self.head = "newcommit456"
+        return self.head
 
 
 class FakeOllama:
@@ -138,6 +161,59 @@ class ProposalTests(unittest.TestCase):
         stored = database.proposal(result.proposal_id)
         self.assertEqual(stored["proposed_diff"], VALID_DIFF)
         self.assertEqual(json.loads(stored["risks_json"])[0], "Behavior changes for callers that rely on whitespace.")
+
+    def test_apply_unified_diff_preserves_context_and_trailing_newline(self) -> None:
+        updated = apply_unified_diff(VALID_DIFF, target_file="app.py", source=SOURCE, max_bytes=100_000)
+        self.assertEqual(updated, "value = sanitize(input_value.strip())\nreturn value\n")
+
+    def test_explicit_apply_commits_only_a_valid_selected_supported_proposal(self) -> None:
+        database, finding_id, directory = make_database()
+        self.addCleanup(directory.cleanup)
+        database.set_repository_selection("acme/widget", True)
+        proposal = propose_finding(
+            finding_id, settings=Settings(ollama_model="test-model"), database=database,
+            github=FakeGitHub(), ollama=FakeOllama(),  # type: ignore[arg-type]
+        )
+        writer = FakeWriter()
+        result = apply_proposal(
+            proposal.proposal_id, settings=Settings(proposal_max_diff_bytes=100_000),
+            database=database, github=writer,  # type: ignore[arg-type]
+        )
+        self.assertEqual(result.repository, "acme/widget")
+        self.assertEqual(result.branch, "main")
+        self.assertEqual(result.commit_sha, "newcommit456")
+        self.assertEqual(
+            writer.commits,
+            [("acme/widget", "app.py", "value = sanitize(input_value.strip())\nreturn value\n", "main", "file123")],
+        )
+        self.assertEqual(database.proposal(proposal.proposal_id)["applied_commit_sha"], "newcommit456")
+        with self.assertRaises(ProposalEligibilityError):
+            apply_proposal(proposal.proposal_id, settings=Settings(), database=database, github=writer)  # type: ignore[arg-type]
+
+    def test_apply_refuses_stale_branch_without_writing(self) -> None:
+        database, finding_id, directory = make_database()
+        self.addCleanup(directory.cleanup)
+        database.set_repository_selection("acme/widget", True)
+        proposal = propose_finding(
+            finding_id, settings=Settings(ollama_model="test-model"), database=database,
+            github=FakeGitHub(), ollama=FakeOllama(),  # type: ignore[arg-type]
+        )
+        writer = FakeWriter(head="movedcommit999")
+        with self.assertRaisesRegex(ProposalEligibilityError, "default branch moved"):
+            apply_proposal(proposal.proposal_id, settings=Settings(), database=database, github=writer)  # type: ignore[arg-type]
+        self.assertEqual(writer.commits, [])
+
+    def test_apply_refuses_an_unselected_repository_before_remote_write(self) -> None:
+        database, finding_id, directory = make_database()
+        self.addCleanup(directory.cleanup)
+        proposal = propose_finding(
+            finding_id, settings=Settings(ollama_model="test-model"), database=database,
+            github=FakeGitHub(), ollama=FakeOllama(),  # type: ignore[arg-type]
+        )
+        writer = FakeWriter()
+        with self.assertRaisesRegex(ProposalEligibilityError, "not currently selected"):
+            apply_proposal(proposal.proposal_id, settings=Settings(), database=database, github=writer)  # type: ignore[arg-type]
+        self.assertEqual(writer.commits, [])
 
 
 if __name__ == "__main__":

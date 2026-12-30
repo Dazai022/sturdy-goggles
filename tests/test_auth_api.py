@@ -144,7 +144,7 @@ class AuthApiTests(unittest.TestCase):
                 tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             finally:
                 connection.close()
-            self.assertEqual(version, 9)
+            self.assertEqual(version, 10)
             self.assertTrue({"users", "sessions", "github_installations", "user_installations", "user_repositories"} <= tables)
 
 
