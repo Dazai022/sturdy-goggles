@@ -6,7 +6,7 @@ Tagline: **Detect. Repair. Validate. Review.**
 
 ## Current status
 
-The read-only repository workflow is implemented: GitHub REST pagination, explicit local selection, commit-pinned source retrieval, bounded Ollama analysis, evidence validation, SQLite scan history, and incomplete-scan reporting.
+The repository workflow supports read-only scanning and proposal generation, plus a separately authenticated explicit apply command for validated proposals.
 
 ## Installation
 
@@ -17,7 +17,7 @@ Use Python 3.13.5 on Windows. From the project directory:
 Copy-Item .env.example .env
 ```
 
-Keep `.env` local and untracked. Create a GitHub fine-grained token with only `Contents: Read-only` and `Metadata: Read-only` for the repositories you intend to inspect. Set it as `REPOSENTINEL_GITHUB_TOKEN`; it is never printed or logged. The persisted SQLite selection starts empty and denies every repository until you explicitly select one.
+Keep `.env` local and untracked. Create a GitHub fine-grained token with only `Contents: Read-only` and `Metadata: Read-only` for the repositories you intend to inspect. Set it as `REPOSENTINEL_GITHUB_TOKEN`; it is never printed or logged. The persisted SQLite selection starts empty and denies every repository until you explicitly select one. Applying a proposal needs a separate `REPOSENTINEL_GITHUB_WRITE_TOKEN` scoped to the selected repository with `Contents: Read and write` and metadata read access. The scanner never uses this write token.
 
 ## Repository selection and scanning
 
@@ -31,6 +31,7 @@ Keep `.env` local and untracked. Create a GitHub fine-grained token with only `C
 .\.venv\Scripts\python.exe -m reposentinel propose --finding-id FINDING_ID
 .\.venv\Scripts\python.exe -m reposentinel proposals
 .\.venv\Scripts\python.exe -m reposentinel proposal PROPOSAL_ID
+.\.venv\Scripts\python.exe -m reposentinel apply PROPOSAL_ID
 ```
 
 For local dashboard/API development, run the authenticated API on loopback:
@@ -49,11 +50,11 @@ The default scan limit is 100 source files, 100,000 bytes per file, and 2,000,00
 
 `export report.json` writes a JSON report containing the repository, pinned commit, coverage metrics, per-file outcomes, findings, verification state, errors, and limitations. It never includes credentials or raw source dumps. Exporting a report may make read-only GitHub content requests to recheck citations at the scan commit when a token is configured.
 
-## Read-only repair proposals
+## Repair proposals and explicit apply
 
 `propose --finding-id FINDING_ID` is available only for a finding whose evidence was independently marked `supported`. It retrieves the exact source at the finding's scan commit, asks the local Ollama model for one structured minimal unified diff, validates the target path, hunk structure, line counts, and applicability, and stores the result in SQLite. Configure `REPOSENTINEL_PROPOSAL_MAX_DIFF_BYTES` to bound the diff size.
 
-Use `proposals` to list stored results and `proposal PROPOSAL_ID` to display a proposal. Results are labeled `proposed` when the diff is structurally valid and applicable, or `invalid` when generation/validation failed. A proposal is untrusted and still requires human review; it is not proof that a vulnerability is fixed. `unverified` and `rejected` findings are refused without changing their verification status. This milestone never applies diffs, writes repository files, creates branches, commits, pushes, opens pull requests, executes repository code, or installs dependencies.
+Use `proposals` to list stored results and `proposal PROPOSAL_ID` to display a proposal. Results are labeled `proposed` when the diff is structurally valid and applicable, or `invalid` when generation/validation failed. A proposal is untrusted and still requires human review; it is not proof that a vulnerability is fixed. `unverified` and `rejected` findings are refused without changing their verification status. Nothing is written during scan or proposal generation. After reviewing a proposal, `apply PROPOSAL_ID` is the explicit action that writes one validated file directly to the repository default branch using the separate write token. Apply rechecks the selected repository, supported finding, proposal hash, pinned source evidence, target file, and current default-branch commit. It creates a commit with the pinned base as its parent and updates the branch without force, so a concurrent branch move makes GitHub reject the update. The resulting commit SHA is recorded locally. It does not create branches or pull requests, execute repository code, or install dependencies.
 
 ## Local LLM analysis
 
@@ -111,7 +112,7 @@ The default schedule is 19:00–23:00 in `Asia/Kolkata`. A local agent cannot sc
 
 ## Security boundaries
 
-The project does not execute repository code, install repository dependencies, create branches, write repository files, push, or open pull requests. Future repair actions must remain behind explicit approvals bound to a base commit and patch hash.
+The project does not execute repository code or install repository dependencies. The only write path is the user-invoked `apply` command, which commits a validated one-file proposal to the default branch after binding it to the recorded base commit and diff hash.
 
 ## Tests
 
@@ -119,7 +120,7 @@ The project does not execute repository code, install repository dependencies, c
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The suite uses mocked GitHub and Ollama responses and does not require a GitHub token or network access. It verifies schema validation, exact evidence matching, incomplete-scan persistence, report export, proposal safety, retry behavior, and the synthetic demo fixture.
+The suite uses mocked GitHub and Ollama responses and does not require a GitHub token or network access. It verifies schema validation, exact evidence matching, incomplete-scan persistence, report export, proposal safety and explicit apply guards, retry behavior, and the synthetic demo fixture.
 ## GitHub App integration (read-only foundation)
 
 SentraForge can discover repositories through a GitHub App without cloning or executing repository code. The App must use only the minimum read permissions: repository metadata (read-only) and contents (read-only). Do not grant Actions, workflows, administration, pull request write, or organization-management permissions.

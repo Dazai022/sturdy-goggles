@@ -11,10 +11,10 @@ from reposentinel import __version__
 from reposentinel.allowlist import RepositoryAllowlist
 from reposentinel.config import get_settings
 from reposentinel.db import Database
-from reposentinel.github import GitHubClient, GitHubError, MissingCredentialsError
+from reposentinel.github import GitHubClient, GitHubError, GitHubWriter, MissingCredentialsError
 from reposentinel.llm import OllamaClient, OllamaUnavailable, read_source_file
 from reposentinel.report import build_report
-from reposentinel.proposal import ProposalError, ProposalEligibilityError, propose_finding
+from reposentinel.proposal import ProposalError, ProposalEligibilityError, apply_proposal, propose_finding
 from reposentinel.scanner import scan_repository
 
 app = typer.Typer(help="Local-first GitHub repository security and maintenance agent.")
@@ -184,12 +184,13 @@ def propose(finding_id: str = typer.Option(..., "--finding-id", help="Persisted 
 
 @app.command()
 def proposals(limit: int = typer.Option(50, min=1, max=200, help="Maximum proposals to show.")) -> None:
-    """List stored read-only patch proposals and their validation state."""
+    """List stored patch proposals and their validation state."""
     database, _ = _database()
     rows = database.proposals(limit)
     table = Table("Created", "Proposal", "Repository", "Finding", "Target", "Base commit", "Status", "Errors")
     for row in rows:
-        table.add_row(str(row["created_at"]), str(row["id"]), str(row["full_name"]), str(row["finding_id"]), str(row["target_file"]), str(row["base_commit_sha"])[:12], str(row["validation_status"]), str(row["validation_errors"] or "-"))
+        result = "applied" if row["applied_commit_sha"] else str(row["validation_status"])
+        table.add_row(str(row["created_at"]), str(row["id"]), str(row["full_name"]), str(row["finding_id"]), str(row["target_file"]), str(row["base_commit_sha"])[:12], result, str(row["validation_errors"] or "-"))
     console.print(table if rows else "No patch proposals recorded.")
 
 
@@ -216,7 +217,33 @@ def proposal_detail(proposal_id: str) -> None:
         "risks": json.loads(row["risks_json"] or "[]"),
         "validation_recommendations": json.loads(row["validation_recommendations_json"] or "[]"),
         "proposed_diff": row["proposed_diff"],
-        "read_only": True,
+        "applied_commit_sha": row["applied_commit_sha"],
+        "applied_at": row["applied_at"],
+        "read_only": not bool(row["applied_commit_sha"]),
+    })
+
+
+@app.command("apply")
+def apply(proposal_id: str = typer.Argument(..., help="Validated proposal ID to commit to the repository default branch.")) -> None:
+    """Explicitly apply one validated proposal to the unchanged repository default branch."""
+    database, settings = _database()
+    try:
+        result = apply_proposal(
+            proposal_id,
+            settings=settings,
+            database=database,
+            github=GitHubWriter(settings),
+        )
+    except (GitHubError, ProposalError, ValueError) as error:
+        console.print(f"[red]Proposal was not applied:[/red] {error}")
+        raise typer.Exit(code=2) from error
+    console.print_json(data={
+        "proposal_id": result.proposal_id,
+        "repository": result.repository,
+        "target_file": result.target_file,
+        "branch": result.branch,
+        "commit_sha": result.commit_sha,
+        "applied": True,
     })
 
 

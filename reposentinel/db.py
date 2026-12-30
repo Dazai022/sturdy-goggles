@@ -8,7 +8,7 @@ from typing import Iterator
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 class ScanAlreadyRunning(ValueError):
@@ -290,6 +290,18 @@ class Database:
                     """
                 )
             current = max(current, 9)
+            if current < 10:
+                connection.executescript(
+                    """
+                    CREATE TABLE proposal_applications (
+                        proposal_id TEXT PRIMARY KEY REFERENCES proposals(id),
+                        commit_sha TEXT NOT NULL,
+                        applied_at TEXT NOT NULL
+                    );
+                    UPDATE schema_version SET version = 10;
+                    """
+                )
+                current = 10
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS github_installation_states (
                     nonce TEXT PRIMARY KEY,
@@ -657,13 +669,26 @@ class Database:
     def proposal(self, proposal_id: str) -> sqlite3.Row | None:
         with self.connection() as connection:
             return connection.execute(
-                """SELECT p.*, r.full_name FROM proposals p JOIN repositories r ON r.id = p.repository_id
+                """SELECT p.*, r.full_name, pa.commit_sha AS applied_commit_sha, pa.applied_at
+                   FROM proposals p JOIN repositories r ON r.id = p.repository_id
+                   LEFT JOIN proposal_applications pa ON pa.proposal_id = p.id
                    WHERE p.id = ?""", (proposal_id,)
             ).fetchone()
 
     def proposals(self, limit: int = 50) -> list[sqlite3.Row]:
         with self.connection() as connection:
             return list(connection.execute(
-                """SELECT p.*, r.full_name FROM proposals p JOIN repositories r ON r.id = p.repository_id
+                """SELECT p.*, r.full_name, pa.commit_sha AS applied_commit_sha, pa.applied_at
+                   FROM proposals p JOIN repositories r ON r.id = p.repository_id
+                   LEFT JOIN proposal_applications pa ON pa.proposal_id = p.id
                    ORDER BY p.created_at DESC LIMIT ?""", (limit,)
             ))
+
+    def mark_proposal_applied(self, proposal_id: str, commit_sha: str) -> None:
+        if not commit_sha.strip():
+            raise ValueError("Applied commit SHA cannot be empty")
+        with self.connection() as connection:
+            connection.execute(
+                "INSERT INTO proposal_applications(proposal_id, commit_sha, applied_at) VALUES (?, ?, ?)",
+                (proposal_id, commit_sha, datetime.now(timezone.utc).isoformat()),
+            )

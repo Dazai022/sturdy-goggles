@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     github_app_max_retries: int = 2
     github_app_retry_backoff_seconds: float = 0.5
     github_token: SecretStr | None = None
+    github_write_token: SecretStr | None = None
     allowed_repositories: list[str] = Field(default_factory=list)
     github_api_url: str = "https://api.github.com"
     timezone: str = "Asia/Kolkata"
