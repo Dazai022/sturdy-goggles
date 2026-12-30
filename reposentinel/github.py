@@ -200,25 +200,81 @@ class GitHubWriter:
     def read_file_info(self, full_name: str, path: str, ref: str) -> GitHubFile:
         return self._client.read_file_info(full_name, path, ref)
 
-    def commit_file(self, full_name: str, path: str, content: str, *, branch: str, sha: str, message: str) -> str:
+    def commit_file(
+        self, full_name: str, path: str, content: str, *, branch: str, base_commit_sha: str, sha: str, message: str
+    ) -> str:
         owner, repo = _split_full_name(full_name)
-        encoded_path = "/".join(quote(part) for part in path.split("/"))
-        response = self._client._request(
-            "PUT",
-            f"/repos/{quote(owner)}/{quote(repo)}/contents/{encoded_path}",
-            json={
-                "message": message,
-                "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
-                "sha": sha,
-                "branch": branch,
-            },
+        repository_path = f"/repos/{quote(owner)}/{quote(repo)}"
+
+        # Walk one tree level at a time so deeply nested targets do not depend on
+        # GitHub's recursive-tree response limit, and retain executable file mode.
+        commit_payload = self._client._json(
+            self._client._request("GET", f"{repository_path}/git/commits/{quote(base_commit_sha)}")
         )
-        payload = self._client._json(response)
-        commit = payload.get("commit") if isinstance(payload, dict) else None
-        commit_sha = commit.get("sha") if isinstance(commit, dict) else None
-        if not isinstance(commit_sha, str) or not commit_sha:
-            raise APIResponseError("GitHub did not return the update commit SHA")
-        return commit_sha
+        tree = commit_payload.get("tree") if isinstance(commit_payload, dict) else None
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+        if not isinstance(tree_sha, str) or not tree_sha:
+            raise APIResponseError("GitHub returned no tree for the proposal base commit")
+        path_parts = path.split("/")
+        mode: str | None = None
+        for index, part in enumerate(path_parts):
+            tree_payload = self._client._json(
+                self._client._request("GET", f"{repository_path}/git/trees/{quote(tree_sha)}")
+            )
+            entries = tree_payload.get("tree") if isinstance(tree_payload, dict) else None
+            if not isinstance(entries, list):
+                raise APIResponseError("GitHub returned an invalid Git tree")
+            entry = next((item for item in entries if isinstance(item, dict) and item.get("path") == part), None)
+            if entry is None:
+                raise APIResponseError("Proposal target is missing from its pinned base commit")
+            expected_type = "tree" if index < len(path_parts) - 1 else "blob"
+            if entry.get("type") != expected_type or not isinstance(entry.get("sha"), str):
+                raise APIResponseError("Proposal target tree does not match the pinned source file")
+            tree_sha = entry["sha"]
+            if expected_type == "blob":
+                mode = entry.get("mode")
+                if entry["sha"] != sha:
+                    raise APIResponseError("Proposal target changed since its pinned source was read")
+        if mode not in {"100644", "100755"}:
+            raise APIResponseError("Proposal target has an unsupported Git file mode")
+
+        blob_payload = self._client._json(self._client._request(
+            "POST", f"{repository_path}/git/blobs", json={"content": content, "encoding": "utf-8"}
+        ))
+        blob_sha = blob_payload.get("sha") if isinstance(blob_payload, dict) else None
+        if not isinstance(blob_sha, str) or not blob_sha:
+            raise APIResponseError("GitHub did not return the proposal blob SHA")
+        tree_payload = self._client._json(self._client._request(
+            "POST",
+            f"{repository_path}/git/trees",
+            json={"base_tree": commit_payload["tree"]["sha"], "tree": [
+                {"path": path, "mode": mode, "type": "blob", "sha": blob_sha}
+            ]},
+        ))
+        updated_tree_sha = tree_payload.get("sha") if isinstance(tree_payload, dict) else None
+        if not isinstance(updated_tree_sha, str) or not updated_tree_sha:
+            raise APIResponseError("GitHub did not return the updated tree SHA")
+        new_commit_payload = self._client._json(self._client._request(
+            "POST",
+            f"{repository_path}/git/commits",
+            json={"message": message, "tree": updated_tree_sha, "parents": [base_commit_sha]},
+        ))
+        new_commit_sha = new_commit_payload.get("sha") if isinstance(new_commit_payload, dict) else None
+        if not isinstance(new_commit_sha, str) or not new_commit_sha:
+            raise APIResponseError("GitHub did not return the proposal commit SHA")
+
+        # A non-force ref update only succeeds if the pinned base is still the
+        # branch tip (or remains its ancestor), preventing a stale-base commit.
+        ref_payload = self._client._json(self._client._request(
+            "PATCH",
+            f"{repository_path}/git/refs/heads/{quote(branch, safe='/')}",
+            json={"sha": new_commit_sha, "force": False},
+        ))
+        ref_object = ref_payload.get("object") if isinstance(ref_payload, dict) else None
+        ref_sha = ref_object.get("sha") if isinstance(ref_object, dict) else None
+        if ref_sha != new_commit_sha:
+            raise APIResponseError("GitHub did not update the default branch to the proposal commit")
+        return new_commit_sha
 
 
 def _split_full_name(full_name: str) -> tuple[str, str]:

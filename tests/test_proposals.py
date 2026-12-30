@@ -7,7 +7,7 @@ import httpx
 
 from reposentinel.config import Settings
 from reposentinel.db import Database
-from reposentinel.github import GitHubFile, GitHubRepository
+from reposentinel.github import GitHubFile, GitHubRepository, GitHubWriter
 from reposentinel.llm import OllamaClient, PatchProposal
 from reposentinel.proposal import ProposalEligibilityError, apply_proposal, apply_unified_diff, propose_finding, validate_unified_diff
 
@@ -47,7 +47,9 @@ class FakeWriter:
     def read_file_info(self, full_name: str, path: str, ref: str) -> GitHubFile:
         return GitHubFile(path, "file123", self.source)
 
-    def commit_file(self, full_name: str, path: str, content: str, *, branch: str, sha: str, message: str) -> str:
+    def commit_file(
+        self, full_name: str, path: str, content: str, *, branch: str, base_commit_sha: str, sha: str, message: str
+    ) -> str:
         self.commits.append((full_name, path, content, branch, sha))
         self.source = content
         self.head = "newcommit456"
@@ -89,6 +91,40 @@ def make_database(status: str = "supported") -> tuple[Database, str, tempfile.Te
 
 
 class ProposalTests(unittest.TestCase):
+    def test_github_writer_updates_default_branch_without_force_from_pinned_base(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.path.endswith("/git/commits/base123"):
+                return httpx.Response(200, json={"tree": {"sha": "root-tree"}})
+            if request.url.path.endswith("/git/trees/root-tree"):
+                return httpx.Response(200, json={"tree": [
+                    {"path": "app.py", "type": "blob", "mode": "100755", "sha": "file123"}
+                ]})
+            if request.url.path.endswith("/git/blobs"):
+                return httpx.Response(201, json={"sha": "blob456"})
+            if request.url.path.endswith("/git/trees"):
+                return httpx.Response(201, json={"sha": "updated-tree"})
+            if request.url.path.endswith("/git/commits"):
+                self.assertEqual(request.read(), b'{"message":"proposal","tree":"updated-tree","parents":["base123"]}')
+                return httpx.Response(201, json={"sha": "newcommit456"})
+            if request.method == "PATCH" and request.url.path.endswith("/git/refs/heads/main"):
+                self.assertEqual(request.read(), b'{"sha":"newcommit456","force":false}')
+                return httpx.Response(200, json={"object": {"sha": "newcommit456"}})
+            return httpx.Response(404)
+
+        writer = GitHubWriter(
+            Settings(github_write_token="write-token"), transport=httpx.MockTransport(handler)
+        )
+        commit_sha = writer.commit_file(
+            "acme/widget", "app.py", "updated\n", branch="main", base_commit_sha="base123",
+            sha="file123", message="proposal",
+        )
+        self.assertEqual(commit_sha, "newcommit456")
+        self.assertTrue(all(request.headers["authorization"] == "Bearer write-token" for request in requests))
+        self.assertEqual([request.method for request in requests], ["GET", "GET", "POST", "POST", "POST", "PATCH"])
+
     def test_valid_supported_finding_is_proposed_and_only_reads_snapshot(self) -> None:
         database, finding_id, directory = make_database()
         self.addCleanup(directory.cleanup)

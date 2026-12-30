@@ -254,6 +254,7 @@ def apply_proposal(
             str(proposal["target_file"]),
             updated_content,
             branch=branch,
+            base_commit_sha=base_commit,
             sha=branch_file.sha,
             message=f"Apply validated RepoSentinel proposal {proposal_id[:8]}",
         )
